@@ -34,7 +34,7 @@ def get_data_dir():
     exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
     candidates = [exe_dir]
     if os.environ.get('APPDATA'):
-        candidates.append(os.path.join(os.environ['APPDATA'], 'tyfm'))
+        candidates.append(os.path.join(os.environ['APPDATA'], 'tyfm下载'))
     candidates.append(os.path.expanduser('~'))
     for d in candidates:
         try:
@@ -410,7 +410,7 @@ class DownloadApp:
         self.current_chapters = []
         self.current_book_title = ''
         self.current_book_narrator = ''
-        self.download_folder = tk.StringVar(value=os.path.join(APP_DIR, 'tyfm'))
+        self.download_folder = tk.StringVar(value=os.path.join(APP_DIR, 'tyfm下载'))
 
         self.downloading = False
         self.stopping = False
@@ -849,8 +849,8 @@ class DownloadApp:
         if not self.current_book_title:
             self.update_completed_failed(0, 0)
             return
-        folder_name = sanitize_name(self.current_book_title)
-        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'tyfm')
+        folder_name = sanitize_name('%s-%s' % (self.current_book_title, self.current_book_narrator))
+        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'tyfm下载')
         json_path = os.path.join(save_root, folder_name, '%s.json' % folder_name)
         self.json_path = json_path
         completed, failed = 0, 0
@@ -1086,13 +1086,14 @@ class DownloadApp:
                             pass
 
     def _prepare_context(self):
-        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'tyfm')
+        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'tyfm下载')
         with self.chapters_lock:
             book_title = self.current_book_title
+            book_narrator = self.current_book_narrator
             current_chapters = list(self.current_chapters)
         book = self.current_book
         album_id = book['id'] if book else None
-        folder_name = sanitize_name(book_title)
+        folder_name = sanitize_name('%s-%s' % (book_title, book_narrator))
         save_dir = os.path.join(save_root, folder_name)
         os.makedirs(save_dir, exist_ok=True)
         json_path = os.path.join(save_dir, '%s.json' % folder_name)

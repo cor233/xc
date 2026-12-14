@@ -35,7 +35,7 @@ def get_data_dir():
     exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
     candidates = [exe_dir]
     if os.environ.get('APPDATA'):
-        candidates.append(os.path.join(os.environ['APPDATA'], 'syp'))
+        candidates.append(os.path.join(os.environ['APPDATA'], 'syp下载'))
     candidates.append(os.path.expanduser('~'))
     for d in candidates:
         try:
@@ -555,7 +555,7 @@ class DownloadApp:
         self.current_chapters = []
         self.current_book_title = ''
         self.current_book_narrator = ''
-        self.download_folder = tk.StringVar(value=os.path.join(APP_DIR, 'syp'))
+        self.download_folder = tk.StringVar(value=os.path.join(APP_DIR, 'syp下载'))
 
         self.downloading = False
         self.stopping = False
@@ -995,7 +995,7 @@ class DownloadApp:
             self.update_completed_failed(0, 0)
             return
         folder_name = sanitize_name('%s-%s' % (self.current_book_title, self.current_book_narrator))
-        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'syp')
+        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'syp下载')
         json_path = os.path.join(save_root, folder_name, '%s.json' % folder_name)
         self.json_path = json_path
         completed, failed = 0, 0
@@ -1231,7 +1231,7 @@ class DownloadApp:
                             pass
 
     def _prepare_context(self):
-        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'syp')
+        save_root = self.download_folder.get() or os.path.join(APP_DIR, 'syp下载')
         with self.chapters_lock:
             book_title = self.current_book_title
             book_narrator = self.current_book_narrator

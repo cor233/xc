@@ -26,6 +26,35 @@ jobs:
         cd syp
         python -m nuitka --standalone --windows-disable-console --enable-plugin=tk-inter --remove-output --assume-yes-for-downloads --output-dir=dist --windows-icon-from-ico=icon.ico syp.py
 
+    - name: 创建快捷方式脚本
+      shell: pwsh
+      run: |
+        @'
+        $name = 'syp'
+        $exe  = Join-Path $PSScriptRoot "$name.exe"
+        $ws   = New-Object -ComObject WScript.Shell
+
+        $startLnk = Join-Path ([Environment]::GetFolderPath('Programs')) "$name.lnk"
+        $lnk = $ws.CreateShortcut($startLnk)
+        $lnk.TargetPath       = $exe
+        $lnk.IconLocation     = "$exe,0"
+        $lnk.WorkingDirectory = $PSScriptRoot
+        $lnk.Save()
+
+        $deskLnk = Join-Path ([Environment]::GetFolderPath('Desktop')) "$name.lnk"
+        $lnk2 = $ws.CreateShortcut($deskLnk)
+        $lnk2.TargetPath       = $exe
+        $lnk2.IconLocation     = "$exe,0"
+        $lnk2.WorkingDirectory = $PSScriptRoot
+        $lnk2.Save()
+        '@ | Set-Content -Encoding UTF8 syp/dist/syp.dist/create_shortcut.ps1
+
+        @'
+        @echo off
+        powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0create_shortcut.ps1"
+        pause
+        '@ | Set-Content -Encoding ASCII syp/dist/syp.dist/create_shortcut.bat
+
     - name: 上传 Artifact
       uses: actions/upload-artifact@v4
       with:

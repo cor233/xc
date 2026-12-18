@@ -1420,7 +1420,19 @@ class DownloadApp:
             self.root.destroy()
 
 def main():
+    import ctypes
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('syp.downloader')
+    except Exception:
+        pass
     root = tk.Tk()
+    try:
+        base = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+        ico = os.path.join(base, 'icon.ico')
+        if os.path.exists(ico):
+            root.iconbitmap(ico)
+    except Exception:
+        pass
     app = DownloadApp(root)
 
     def _excepthook(exc_type, exc_value, exc_tb):

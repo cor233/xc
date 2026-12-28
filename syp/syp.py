@@ -650,7 +650,7 @@ class DownloadApp:
         self.result_tree.column('title', width=280, minwidth=200, anchor=tk.CENTER, stretch=True)
         self.result_tree.column('narrator', width=160, minwidth=100, anchor=tk.CENTER, stretch=True)
 
-        self.result_tree.bind('<<TreeviewSelect>>', self.on_book_select)
+        self.result_tree.bind('<Double-1>', self.on_book_select)
 
         sl = ttk.Scrollbar(result_frame, orient=tk.VERTICAL, command=self.result_tree.yview)
         self.result_tree.configure(yscrollcommand=sl.set)
@@ -816,15 +816,7 @@ class DownloadApp:
         self.status('搜索: %s' % keyword)
         for item in self.result_tree.get_children():
             self.result_tree.delete(item)
-        self.chapter_tree.delete(*self.chapter_tree.get_children())
         self.search_results = []
-        self.current_book = None
-        with self.chapters_lock:
-            self.current_chapters = []
-        with self.chapter_items_lock:
-            self.chapter_items.clear()
-        self.update_completed_failed(0, 0)
-        self.update_interval_total()
 
         def do_search():
             try:
@@ -860,10 +852,18 @@ class DownloadApp:
         self.status('找到 %d 本书籍' % len(books))
 
     def on_book_select(self, event):
-        selection = self.result_tree.selection()
-        if not selection:
+        try:
+            if str(self.result_tree.cget('selectmode')) == 'none':
+                return
+        except tk.TclError:
             return
-        idx = int(selection[0]) - 1
+        iid = self.result_tree.identify_row(event.y)
+        if not iid:
+            return
+        try:
+            idx = int(iid) - 1
+        except ValueError:
+            return
         if idx < 0 or idx >= len(self.search_results):
             return
         book = self.search_results[idx]
@@ -871,12 +871,16 @@ class DownloadApp:
         with self.downloading_lock:
             is_downloading = self.downloading
 
+        if is_downloading:
+            msg = '确定要更换当前书籍为《%s》吗?\n当前有下载任务, 将等待正在下载的章节完成后停止并切换。' % book['title']
+        else:
+            msg = '确定要更换当前书籍为《%s》吗?' % book['title']
+        if not messagebox.askyesno('更换确认', msg):
+            return
+
         if not is_downloading:
             self._pending_book = book
             self._switch_book(book)
-            return
-
-        if not messagebox.askyesno('提示', '当前有下载任务, 是否停止并切换书籍?'):
             return
 
         with self.downloading_lock:

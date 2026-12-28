@@ -209,8 +209,7 @@ class SourceClient:
 
 def _probe_file(session, url, headers, timeout):
     try:
-        r = session.get(url, headers=headers, stream=True, timeout=timeout)
-        try:
+        with session.get(url, headers=headers, stream=True, timeout=timeout) as r:
             ct = (r.headers.get('Content-Type') or '').lower()
             if r.status_code in (429, 503) or 'json' in ct:
                 return None, False, 'rate_limited'
@@ -226,8 +225,6 @@ def _probe_file(session, url, headers, timeout):
             elif cl and cl.isdigit() and r.status_code == 200:
                 total = int(cl)
             return total, accept, ct
-        finally:
-            r.close()
     except Exception:
         return None, False, ''
 
@@ -235,21 +232,21 @@ def _download_range(session, url, headers, start, end, save_path, timeout):
     h = dict(headers)
     h['Range'] = 'bytes=%d-%d' % (start, end)
     try:
-        r = session.get(url, headers=h, stream=True, timeout=timeout)
-        ct = (r.headers.get('Content-Type') or '').lower()
-        if r.status_code in (429, 503) or 'json' in ct:
-            return -2
-        if r.status_code != 206:
-            return -3
-        r.raise_for_status()
-        written = 0
-        with open(save_path, 'wb') as f:
-            for chunk in r.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                written += len(chunk)
-        return written if written > 0 else -1
+        with session.get(url, headers=h, stream=True, timeout=timeout) as r:
+            ct = (r.headers.get('Content-Type') or '').lower()
+            if r.status_code in (429, 503) or 'json' in ct:
+                return -2
+            if r.status_code != 206:
+                return -3
+            r.raise_for_status()
+            written = 0
+            with open(save_path, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    written += len(chunk)
+            return written if written > 0 else -1
     except Exception:
         return -1
 
@@ -275,19 +272,18 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
     last_err = ['']
 
     def _single_download():
-        r = session.get(url, headers=headers, stream=True, timeout=(10, 60))
-        ct = (r.headers.get('Content-Type') or '').lower()
-        if r.status_code in (429, 503) or 'json' in ct:
-            r.close()
-            return 'rate_limited'
-        r.raise_for_status()
-        written = 0
-        with open(temp_path, 'wb') as f:
-            for chunk in r.iter_content(chunk_size=65536):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                written += len(chunk)
+        with session.get(url, headers=headers, stream=True, timeout=(10, 60)) as r:
+            ct = (r.headers.get('Content-Type') or '').lower()
+            if r.status_code in (429, 503) or 'json' in ct:
+                return 'rate_limited'
+            r.raise_for_status()
+            written = 0
+            with open(temp_path, 'wb') as f:
+                for chunk in r.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    written += len(chunk)
         if written == 0:
             raise Exception('下载字节数为 0')
         os.replace(temp_path, save_path)
@@ -625,12 +621,6 @@ class DownloadApp:
         if isinstance(entry, dict):
             return entry.get('status', '')
         return entry or ''
-
-    @staticmethod
-    def _record_err(entry):
-        if isinstance(entry, dict):
-            return entry.get('err', '')
-        return ''
 
     @classmethod
     def _is_done(cls, entry):
@@ -1008,6 +998,13 @@ class DownloadApp:
                                                 args=(start, end, sid), daemon=True)
         self.download_thread.start()
 
+    def _mark_chapter_done(self, chap_num, key, json_path):
+        with self.record_lock:
+            self.record_cache[key] = {'status': '完成', 'err': ''}
+        self.update_chapter_status(chap_num, '完成')
+        self.flush_record(json_path)
+        self._update_stats_from_cache()
+
     def download_one_chapter(self, chap_num, chap, save_dir, json_path, album_id, sid):
         if sid != self.session_id or self.stopping:
             return False, '取消'
@@ -1027,11 +1024,7 @@ class DownloadApp:
             self.status('跳过已存在: %s' % filename)
             if sid != self.session_id:
                 return False, '取消'
-            with self.record_lock:
-                self.record_cache[key] = {'status': '完成', 'err': ''}
-            self.update_chapter_status(chap_num, '完成')
-            self.flush_record(json_path)
-            self._update_stats_from_cache()
+            self._mark_chapter_done(chap_num, key, json_path)
             return True, '完成'
 
         self.status('处理: %s' % chap_title)
@@ -1068,16 +1061,15 @@ class DownloadApp:
             status_entry = {'status': '失败', 'err': err or '下载失败'}
             self.status('失败: %s (%s)' % (chap_title, err or '下载失败'))
             self.update_chapter_status(chap_num, '失败')
-        else:
-            status_entry = {'status': '完成', 'err': ''}
-            self.status('完成: %s' % filename)
-            self.update_chapter_status(chap_num, '完成')
+            with self.record_lock:
+                self.record_cache[key] = status_entry
+            self.flush_record(json_path)
+            self._update_stats_from_cache()
+            return False, status_entry['err']
 
-        with self.record_lock:
-            self.record_cache[key] = status_entry
-        self.flush_record(json_path)
-        self._update_stats_from_cache()
-        return success, status_entry.get('err') or status_entry['status']
+        self.status('完成: %s' % filename)
+        self._mark_chapter_done(chap_num, key, json_path)
+        return True, '完成'
 
     def flush_record(self, json_path=None):
         path = json_path or self.json_path

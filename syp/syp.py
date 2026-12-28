@@ -12,10 +12,10 @@ from tkinter import ttk, messagebox, filedialog
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from requests.adapters import HTTPAdapter
 
-APP_UA = 'okhttp/4.9.3'
+APP_UA = 'okhttp/5.5.1'
 BROWSER_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
-              'Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0')
+              'Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0')
 API = 'https://api.365ting.com'
 TY = API + '/tingyou-app'
 DEVICE_PREFIX = 'tvbox-tingshijie-'
@@ -606,6 +606,7 @@ class DownloadApp:
         ttk.Label(top, text='保存目录:').pack(side=tk.LEFT, padx=(16, 5))
         ttk.Entry(top, textvariable=self.download_folder, width=28).pack(side=tk.LEFT, padx=5)
         ttk.Button(top, text='浏览', command=self.select_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Button(top, text='打开', command=self.open_download_folder).pack(side=tk.LEFT, padx=5)
 
         ttk.Label(top, text='并发数:').pack(side=tk.LEFT, padx=(16, 5))
         self.workers_spinbox = tk.Spinbox(top, from_=1, to=10, width=5, command=self.update_max_workers)
@@ -793,6 +794,18 @@ class DownloadApp:
         folder = filedialog.askdirectory()
         if folder:
             self.download_folder.set(folder)
+
+    def open_download_folder(self):
+        folder = self.download_folder.get() or os.path.join(APP_DIR, 'syp下载')
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if sys.platform == 'win32':
+                os.startfile(folder)
+            else:
+                import subprocess
+                subprocess.Popen(['xdg-open', folder])
+        except Exception as e:
+            self.error('打开文件夹失败: %s' % e)
 
     def start_search(self):
         if self._searching:

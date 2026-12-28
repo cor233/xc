@@ -14,7 +14,7 @@ from requests.adapters import HTTPAdapter
 
 BROWSER_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
-              'Chrome/156.0.0.0 Safari/537.36 Edg/156.0.0.0')
+              'Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0')
 
 BASE = 'https://appp.fdhtbz.cn'
 SEARCH_BASE = 'https://api-preview.toulaopao.cc'
@@ -65,11 +65,21 @@ def sanitize_name(name):
         name = name[:-1]
     return name
 
-def _make_session():
+def _make_session(api=False):
     s = requests.Session()
     adapter = HTTPAdapter(pool_connections=30, pool_maxsize=30, max_retries=0)
     s.mount('http://', adapter)
     s.mount('https://', adapter)
+    if api:
+        s.headers.update({
+            'User-Agent': BROWSER_UA,
+            'Accept': 'application/json, text/plain, */*',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+            'Referer': 'https://tingyou.fm/',
+            'Origin': 'https://tingyou.fm',
+            'x-listening-session': str(uuid.uuid4()),
+            'x-listening-timezone': 'Asia/Shanghai',
+        })
     return s
 
 class SourceClient:
@@ -77,16 +87,8 @@ class SourceClient:
     def __init__(self, status_cb=None, error_cb=None):
         self.status = status_cb or LOG
         self.error = error_cb or LOG
-        self.session = _make_session()
-        self.session.headers.update({
-            'User-Agent': BROWSER_UA,
-            'Accept': 'application/json, text/plain, */*',
-            'Content-Type': 'application/json',
-            'Referer': 'https://tingyou.fm/',
-            'Origin': 'https://tingyou.fm',
-            'x-listening-session': str(uuid.uuid4()),
-            'x-listening-timezone': 'Asia/Shanghai',
-        })
+        self.session = _make_session(api=True)
+        self.download_session = _make_session(api=False)
         self.status('听友FM 源就绪')
 
     def _parse_chapter(self, c, i):
@@ -268,6 +270,7 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
         'Referer': 'https://tingyou.fm/',
         'Accept': '*/*',
         'Accept-Encoding': 'identity',
+        'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     }
     last_err = ['']
 
@@ -461,6 +464,7 @@ class DownloadApp:
         ttk.Label(top, text='保存目录:').pack(side=tk.LEFT, padx=(16, 5))
         ttk.Entry(top, textvariable=self.download_folder, width=28).pack(side=tk.LEFT, padx=5)
         ttk.Button(top, text='浏览', command=self.select_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Button(top, text='打开', command=self.open_download_folder).pack(side=tk.LEFT, padx=5)
 
         ttk.Label(top, text='并发数:').pack(side=tk.LEFT, padx=(16, 5))
         self.workers_spinbox = tk.Spinbox(top, from_=1, to=10, width=5, command=self.update_max_workers)
@@ -648,6 +652,18 @@ class DownloadApp:
         folder = filedialog.askdirectory()
         if folder:
             self.download_folder.set(folder)
+
+    def open_download_folder(self):
+        folder = self.download_folder.get() or os.path.join(APP_DIR, 'tyfm下载')
+        try:
+            os.makedirs(folder, exist_ok=True)
+            if sys.platform == 'win32':
+                os.startfile(folder)
+            else:
+                import subprocess
+                subprocess.Popen(['xdg-open', folder])
+        except Exception as e:
+            self.error('打开文件夹失败: %s' % e)
 
     def start_search(self):
         if self._searching:
@@ -1040,7 +1056,7 @@ class DownloadApp:
             return False, url_err
 
         self.status('下载: %s' % chap_title)
-        success, err = download_audio(self.client.session, audio_url, filepath,
+        success, err = download_audio(self.client.download_session, audio_url, filepath,
                                       status_cb=self.status,
                                       stopping_check=lambda: sid != self.session_id or self.stopping)
         if sid != self.session_id:

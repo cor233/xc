@@ -26,11 +26,21 @@ SITE_ORIGIN = 'https://tingyouba.com'
 SITE_REFERER = 'https://tingyouba.com/'
 
 LOG_FILE = 'tyfm.log'
+_LOG_LOCK = threading.Lock()
 
 
 def LOG(msg):
     try:
         print('[tyfm]', msg)
+    except Exception:
+        pass
+
+
+def log_line(text):
+    try:
+        with _LOG_LOCK:
+            with open(os.path.join(APP_DIR, LOG_FILE), 'a', encoding='utf-8') as f:
+                f.write(text)
     except Exception:
         pass
 
@@ -101,12 +111,22 @@ class SourceClient:
         self.warmed = False
         self.status('听友FM 源就绪')
 
+    def error_raw(self, tag, message, raw):
+        try:
+            self.error('【%s】%s' % (tag, message))
+        except Exception:
+            LOG('【%s】%s' % (tag, message))
+        log_line('---- RAW【%s】%s %s ----\n%s\n' % (
+            tag, (message or '')[:60], time.strftime('%H:%M:%S'), (raw or '')[:200000]))
+
     def warmup(self):
         if self.warmed:
             return
         try:
             r = self.session.get(SITE_REFERER, timeout=20)
             self.status('预热首页 %d' % r.status_code)
+            for c in self.session.cookies:
+                self.download_session.cookies.set_cookie(c)
         except Exception as e:
             self.status('预热跳过: %s' % e)
         self.warmed = True
@@ -167,14 +187,12 @@ class SourceClient:
                     time.sleep(30 * (attempt + 1))
                     continue
                 if r.status_code != 200:
-                    self.error('搜索返回 %d' % r.status_code)
-                    open(os.path.join(APP_DIR, 'search_dump.json'), 'w', encoding='utf-8').write(r.text[:200000])
+                    self.error_raw('搜索', '返回 %d' % r.status_code, r.text)
                     return []
                 j = r.json()
                 arr = self._find_key_list(j, {'id', 'album_id', 'albumId'})
                 if arr is None:
-                    open(os.path.join(APP_DIR, 'search_dump.json'), 'w', encoding='utf-8').write(json.dumps(j, ensure_ascii=False)[:200000])
-                    self.error('搜索结构未识别, 见 search_dump.json')
+                    self.error_raw('搜索', '结构未识别', json.dumps(j, ensure_ascii=False))
                     return []
                 out = []
                 for a in arr:
@@ -188,7 +206,7 @@ class SourceClient:
                 self.status('搜索命中 %d 条' % len(out))
                 return out
             except Exception as e:
-                self.error('搜索异常: %s' % e)
+                self.error('【搜索】异常: %s' % e)
                 return []
         return []
 
@@ -197,10 +215,15 @@ class SourceClient:
         url = CHAPTER_API.format(album_id=aid)
         self.warmup()
         self.status('正在获取章节列表...')
-        r = self.session.get(url, timeout=20)
+        for attempt in range(3):
+            r = self.session.get(url, timeout=20)
+            if r.status_code == 429 or r.status_code >= 500:
+                time.sleep(5 * (attempt + 1))
+                continue
+            break
         if r.status_code != 200:
-            open(os.path.join(APP_DIR, 'chapters_dump.json'), 'w', encoding='utf-8').write(r.text[:200000])
-            raise RuntimeError('章节请求 %d, 见 chapters_dump.json' % r.status_code)
+            self.error_raw('章节', '请求 %d' % r.status_code, r.text)
+            raise RuntimeError('章节请求 %d, 见 tyfm.log' % r.status_code)
         data = r.json()
         arr = None
         for key in ('chapters', 'results', 'list', 'items', 'data'):
@@ -211,8 +234,8 @@ class SourceClient:
         if arr is None:
             arr = self._find_key_list(data, {'title', 'index', 'id'})
         if not arr:
-            open(os.path.join(APP_DIR, 'chapters_dump.json'), 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False)[:200000])
-            raise RuntimeError('章节数组未找到, 见 chapters_dump.json')
+            self.error_raw('章节', '数组未找到', json.dumps(data, ensure_ascii=False))
+            raise RuntimeError('章节数组未找到, 见 tyfm.log')
         out = []
         for i, c in enumerate(arr):
             idx = c.get('index')
@@ -237,18 +260,24 @@ class SourceClient:
         bodies.append({'album_id': album_id, 'idx': ix})
         self.warmup()
         last = ''
-        for body in bodies:
+        for bi, body in enumerate(bodies):
             try:
                 r = self.session.post(PLAY_API, json=body, timeout=15)
+                if r.status_code == 429:
+                    time.sleep(10 * (bi + 1))
+                    last = 'HTTP 429 限流'
+                    continue
                 if r.status_code != 200:
                     last = 'HTTP %d' % r.status_code
+                    if bi == 0:
+                        self.error_raw('播放', '请求 %d body=%s' % (r.status_code, json.dumps(body, ensure_ascii=False)), r.text)
                     continue
                 j = r.json()
                 u = self._find_url(j)
                 if u:
                     return u
                 last = '无url字段'
-                open(os.path.join(APP_DIR, 'play_dump.json'), 'w', encoding='utf-8').write(json.dumps(j, ensure_ascii=False)[:200000])
+                self.error_raw('播放', '无url字段 body=%s' % json.dumps(body, ensure_ascii=False), json.dumps(j, ensure_ascii=False))
             except Exception as e:
                 last = str(e)
         raise RuntimeError('play_url 未返回: %s' % last)
@@ -258,6 +287,8 @@ def _probe_file(session, url, headers, timeout):
     try:
         with session.get(url, headers=headers, stream=True, timeout=timeout) as r:
             ct = (r.headers.get('Content-Type') or '').lower()
+            if 'mpegurl' in ct or 'm3u8' in ct:
+                return None, False, 'm3u8'
             if r.status_code in (429, 503) or 'json' in ct:
                 return None, False, 'rate_limited'
             if r.status_code not in (200, 206):
@@ -342,6 +373,8 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
         part_files = []
         try:
             total, accept_range, ct = _probe_file(session, url, headers, (10, 60))
+            if ct == 'm3u8':
+                return False, '直链是 m3u8 流, 本版不支持'
             if ct == 'rate_limited':
                 wait_secs = 30 * (attempt + 1)
                 if status_cb:
@@ -463,8 +496,6 @@ class DownloadApp:
         self.load_token = 0
         self._latest_status = '就绪'
         self._pending_book = None
-        self._err_lock = threading.Lock()
-        self._err_fp = None
         self._init_log_file()
         self.create_widgets()
         self.client = SourceClient(status_cb=self.status, error_cb=self.error)
@@ -618,15 +649,7 @@ class DownloadApp:
     def error(self, message):
         if self.destroyed:
             return
-        line = '%s [ERROR] %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), message)
-        with self._err_lock:
-            try:
-                if self._err_fp is None:
-                    self._err_fp = open(os.path.join(APP_DIR, LOG_FILE), 'a', encoding='utf-8')
-                self._err_fp.write(line)
-                self._err_fp.flush()
-            except Exception:
-                pass
+        log_line('%s [ERROR] %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), message))
         self.status('错误: %s' % message)
 
     @staticmethod
@@ -666,7 +689,7 @@ class DownloadApp:
                 import subprocess
                 subprocess.Popen(['xdg-open', folder])
         except Exception as e:
-            self.error('打开文件夹失败: %s' % e)
+            self.error('【系统】打开文件夹失败: %s' % e)
 
     def start_search(self):
         if self._searching:
@@ -686,7 +709,7 @@ class DownloadApp:
             try:
                 books = self.client.search(keyword)
             except Exception as e:
-                self.error('搜索异常: %s' % e)
+                self.error('【搜索】异常: %s' % e)
                 books = []
             try:
                 self.root.after(0, self._on_search_done, books)
@@ -787,7 +810,7 @@ class DownloadApp:
             try:
                 chapters = self.client.get_chapters(book)
             except Exception as e:
-                self.error('加载章节失败: %s' % e)
+                self.error('【章节】加载失败: %s' % e)
                 chapters = []
             try:
                 self.root.after(0, self._on_chapters_loaded, chapters, token)
@@ -1025,7 +1048,10 @@ class DownloadApp:
             if entry and self._is_done(entry):
                 self.update_chapter_status(chap_num, '完成')
                 return True, '完成'
-        filename = '%s.m4a' % sanitize_name(chap['title'])
+        title_part = sanitize_name(chap['title'])
+        while len(('%04d_%s.m4a' % (int(chap.get('index') or chap_num), title_part)).encode('utf-8')) > 180:
+            title_part = title_part[:-1]
+        filename = '%04d_%s.m4a' % (int(chap.get('index') or chap_num), title_part)
         filepath = os.path.join(save_dir, filename)
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
             self.status('跳过已存在: %s' % filename)
@@ -1151,7 +1177,7 @@ class DownloadApp:
                     try:
                         future.result(timeout=0)
                     except Exception as e:
-                        self.error('章节 %d 异常: %s' % (cn, e))
+                        self.error('【下载】章节 %d 异常: %s' % (cn, e))
             if self.stopping and not active:
                 break
             while len(active) < self.max_workers:
@@ -1177,7 +1203,7 @@ class DownloadApp:
             if sid == self.session_id:
                 self.flush_record(json_path)
         except Exception as e:
-            self.error('下载工作线程异常: %s' % e)
+            self.error('【下载】工作线程异常: %s' % e)
         finally:
             self.download_finished(sid)
 
@@ -1209,13 +1235,6 @@ class DownloadApp:
         if self.close_waiting:
             self.close_waiting = False
             self.destroyed = True
-            try:
-                with self._err_lock:
-                    if self._err_fp:
-                        self._err_fp.close()
-                        self._err_fp = None
-            except Exception:
-                pass
             try:
                 self.root.after(0, self.root.destroy)
             except tk.TclError:
@@ -1260,13 +1279,6 @@ class DownloadApp:
             except tk.TclError:
                 pass
         else:
-            try:
-                with self._err_lock:
-                    if self._err_fp:
-                        self._err_fp.close()
-                        self._err_fp = None
-            except Exception:
-                pass
             self.destroyed = True
             self.root.destroy()
 

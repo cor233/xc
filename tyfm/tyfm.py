@@ -14,28 +14,16 @@ from requests.adapters import HTTPAdapter
 
 BROWSER_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
-              'Chrome/120.0.0.0 Safari/537.36')
+              'Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0')
+
+SEARCH_HOST = 'https://api-preview.toulaopao.cc'
+DATA_HOST = 'https://appp.fdhtbz.cn'
+SEARCH_API = SEARCH_HOST + '/listening-api/search'
+CHAPTER_API = DATA_HOST + '/listening-api/chapters/{album_id}?cache_meta=1'
+PLAY_API = DATA_HOST + '/listening-api/play'
 
 SITE_ORIGIN = 'https://tingyouba.com'
 SITE_REFERER = 'https://tingyouba.com/'
-
-API_HOSTS = [
-    'https://tingyouba.com',
-    'https://www.tingyouba.com',
-]
-
-SEARCH_PATHS = ['/listening-api/search', '/api/h5/listening/search']
-ALBUM_TPLS = ['/listening-api/album/{album_id}?cache_meta=1', '/api/h5/listening/album/{album_id}?cache_meta=1']
-CHAPTER_TPLS = ['/listening-api/chapters/{album_id}?cache_meta=1', '/api/h5/listening/chapters/{album_id}?cache_meta=1']
-PLAY_PATHS = ['/listening-api/play', '/api/h5/listening/play']
-
-PLAY_BODIES = [
-    lambda aid, ix: {'album_id': aid, 'chapter_idx': ix},
-    lambda aid, ix: {'album_id': aid, 'chapter_index': ix},
-    lambda aid, ix: {'album_id': aid, 'idx': ix},
-    lambda aid, ix: {'album_id': aid, 'chapter_id': ix},
-    lambda aid, ix: {'albumId': aid, 'chapterIdx': ix},
-]
 
 LOG_FILE = 'tyfm.log'
 
@@ -110,41 +98,33 @@ class SourceClient:
         self.error = error_cb or LOG
         self.session = _make_session(api=True)
         self.download_session = _make_session(api=False)
-        self.good_search = None
-        self.good_chapter_host = None
-        self.good_play = None
-        self._warmed = False
-        self.status('源就绪')
+        self.warmed = False
+        self.status('听友FM 源就绪')
 
-    def _ensure_warm(self):
-        if self._warmed:
+    def warmup(self):
+        if self.warmed:
             return
-        self._warmed = True
         try:
-            r = self.session.get(SITE_REFERER, timeout=25)
-            self.status('预热首页 %d, cookie=%d' % (r.status_code, len(self.session.cookies)))
+            r = self.session.get(SITE_REFERER, timeout=20)
+            self.status('预热首页 %d' % r.status_code)
         except Exception as e:
-            self.status('预热失败 %s' % e)
-        try:
-            self.download_session.get(SITE_REFERER, timeout=25)
-        except Exception:
-            pass
+            self.status('预热跳过: %s' % e)
+        self.warmed = True
 
-    def _find_list(self, obj, need_keys, id_keys, depth=0):
+    def _find_key_list(self, obj, keys, depth=0):
         if depth > 6:
             return None
         if isinstance(obj, list) and obj and isinstance(obj[0], dict):
-            keys = set(obj[0].keys())
-            if (keys & need_keys) and (keys & id_keys):
+            if set(obj[0].keys()) & keys:
                 return obj
         if isinstance(obj, dict):
             for v in obj.values():
-                r = self._find_list(v, need_keys, id_keys, depth + 1)
+                r = self._find_key_list(v, keys, depth + 1)
                 if r is not None:
                     return r
         if isinstance(obj, list):
             for v in obj:
-                r = self._find_list(v, need_keys, id_keys, depth + 1)
+                r = self._find_key_list(v, keys, depth + 2)
                 if r is not None:
                     return r
         return None
@@ -153,13 +133,14 @@ class SourceClient:
         if depth > 8:
             return None
         if isinstance(obj, str):
-            if obj.startswith('http') and any(x in obj.lower() for x in ('.m4a', '.mp3', '.aac', '.m4s', 'auth_key', 'cdn', '/audio', 'xmcdn', '.wma')):
+            if obj.startswith('http') and any(x in obj for x in ('.m4a', '.mp3', '.aac', '.m3u8', 'tingyou', 'fdhtbz', 'toulaopao', 'tingyou8')):
                 return obj
             return None
         if isinstance(obj, dict):
-            for key in ('play_url', 'playUrl', 'audio_url', 'audioUrl', 'url', 'src', 'source', 'real_url', 'play_path', 'media_url'):
-                if key in obj and isinstance(obj[key], str) and obj[key].startswith('http'):
-                    return obj[key]
+            for k in ('play_url', 'url', 'audio_url', 'audioUrl', 'playUrl', 'src', 'file_url', 'fileUrl', 'stream_url', 'location'):
+                v = obj.get(k)
+                if isinstance(v, str) and v.startswith('http'):
+                    return v
             for v in obj.values():
                 r = self._find_url(v, depth + 1)
                 if r:
@@ -171,156 +152,106 @@ class SourceClient:
                     return r
         return None
 
-    def _parse_chapter(self, c, i):
-        idx = c.get('index')
-        if idx is None:
-            idx = c.get('idx')
-        if idx is None:
-            idx = c.get('chapter_idx')
-        if idx is None:
-            idx = c.get('id')
-        if idx is None:
-            idx = i + 1
-        try:
-            idx = int(idx)
-        except Exception:
-            idx = i + 1
-        title = c.get('title') or c.get('name') or c.get('chapter_title') or ('第%d集' % (i + 1))
-        return {'index': idx, 'title': str(title).strip()}
-
-    def _parse_album(self, a):
-        aid = a.get('id') or a.get('album_id') or a.get('albumId') or a.get('external_id')
-        if not aid:
-            return None
-        title = a.get('title') or a.get('name') or a.get('album_title') or ''
-        narrator = a.get('teller') or a.get('author') or a.get('narrator') or a.get('anchor') or ''
-        return {'id': str(aid), 'title': str(title) or ('专辑 ' + str(aid)), 'narrator': str(narrator)}
-
-    def _dump(self, name, text):
-        try:
-            with open(os.path.join(APP_DIR, name), 'w', encoding='utf-8') as f:
-                f.write(text[:40000])
-        except Exception:
-            pass
-
     def search(self, keyword):
         keyword = (keyword or '').strip()
         if not keyword:
             return []
         m = re.match(r'^(\d{8,})$', keyword)
         if m:
-            return [{'id': m.group(1), 'title': '专辑 ' + m.group(1), 'narrator': ''}]
-
-        self._ensure_warm()
-        plans = []
-        if self.good_search:
-            plans.append(self.good_search)
-        for host in API_HOSTS:
-            for p in SEARCH_PATHS:
-                if (host, p) not in plans:
-                    plans.append((host, p))
-
-        for host, path in plans:
-            for attempt in range(2):
-                try:
-                    r = self.session.post(host + path, json={'keyword': keyword, 'page': 1}, timeout=20)
-                    if r.status_code == 404:
-                        self.status('404 %s%s 换下一个' % (host, path))
-                        break
-                    if r.status_code == 403:
-                        self.status('403 %s%s (网关拦截)' % (host, path))
-                        break
-                    if r.status_code == 429:
-                        time.sleep(30 * (attempt + 1))
+            return [{'id': m.group(1), 'title': '专辑 ' + m.group(1), 'narrator': '', 'count': 0}]
+        self.warmup()
+        for attempt in range(3):
+            try:
+                r = self.session.post(SEARCH_API, json={'keyword': keyword, 'page': 1}, timeout=20)
+                if r.status_code == 429:
+                    time.sleep(30 * (attempt + 1))
+                    continue
+                if r.status_code != 200:
+                    self.error('搜索返回 %d' % r.status_code)
+                    open(os.path.join(APP_DIR, 'search_dump.json'), 'w', encoding='utf-8').write(r.text[:200000])
+                    return []
+                j = r.json()
+                arr = self._find_key_list(j, {'id', 'album_id', 'albumId'})
+                if arr is None:
+                    open(os.path.join(APP_DIR, 'search_dump.json'), 'w', encoding='utf-8').write(json.dumps(j, ensure_ascii=False)[:200000])
+                    self.error('搜索结构未识别, 见 search_dump.json')
+                    return []
+                out = []
+                for a in arr:
+                    aid = a.get('id') or a.get('album_id') or a.get('albumId')
+                    if not aid:
                         continue
-                    if r.status_code != 200:
-                        self.error('%s%s -> %d %s' % (host, path, r.status_code, r.text[:120]))
-                        break
-                    ct = (r.headers.get('Content-Type') or '').lower()
-                    if 'json' not in ct:
-                        self.error('%s%s 非JSON(%s)' % (host, path, ct))
-                        break
-                    j = r.json()
-                    self._dump('search_dump.json', json.dumps(j, ensure_ascii=False))
-                    albums = self._find_list(j, {'title', 'name', 'album_title'}, {'id', 'album_id', 'albumId', 'external_id'})
-                    if albums is None:
-                        self.error('搜索结构未识别 %s%s: %s' % (host, path, str(j)[:300]))
-                        break
-                    self.good_search = (host, path)
-                    out = [x for x in (self._parse_album(a) for a in albums) if x]
-                    self.status('搜索命中 %d 条' % len(out))
-                    return out
-                except Exception as e:
-                    self.error('搜索异常 %s%s: %s' % (host, path, e))
-                    break
+                    out.append({'id': str(aid),
+                                'title': str(a.get('title') or a.get('name') or ('专辑 ' + str(aid))),
+                                'narrator': str(a.get('teller') or a.get('author') or a.get('narrator') or ''),
+                                'count': int(a.get('count') or 0)})
+                self.status('搜索命中 %d 条' % len(out))
+                return out
+            except Exception as e:
+                self.error('搜索异常: %s' % e)
+                return []
         return []
 
     def get_chapters(self, book):
         aid = book['id']
-        self._ensure_warm()
-        hosts = ([self.good_chapter_host] if self.good_chapter_host else []) + [h for h in API_HOSTS if h != self.good_chapter_host]
-        last = '章节获取失败'
-        for host in hosts:
-            for tpl in CHAPTER_TPLS:
-                url = host + tpl.format(album_id=aid)
-                try:
-                    r = self.session.get(url, timeout=20)
-                    if r.status_code in (404, 403):
-                        last = '%d %s' % (r.status_code, url)
-                        continue
-                    if r.status_code != 200:
-                        last = '%d %s' % (r.status_code, url)
-                        continue
-                    data = r.json()
-                    self._dump('chapters_dump.json', json.dumps(data, ensure_ascii=False))
-                    chapters = self._find_list(data, {'title', 'name', 'chapter_title'}, {'index', 'idx', 'chapter_idx', 'id'})
-                    if not chapters:
-                        last = '章节数组未找到 %s' % url
-                        continue
-                    self.good_chapter_host = host
-                    out = [self._parse_chapter(c, i) for i, c in enumerate(chapters)]
-                    out.sort(key=lambda x: x['index'])
-                    self.status('获取到 %d 章' % len(out))
-                    return out
-                except Exception as e:
-                    last = '%s %s' % (e, url)
-                    continue
-        raise RuntimeError(last)
+        url = CHAPTER_API.format(album_id=aid)
+        self.warmup()
+        self.status('正在获取章节列表...')
+        r = self.session.get(url, timeout=20)
+        if r.status_code != 200:
+            open(os.path.join(APP_DIR, 'chapters_dump.json'), 'w', encoding='utf-8').write(r.text[:200000])
+            raise RuntimeError('章节请求 %d, 见 chapters_dump.json' % r.status_code)
+        data = r.json()
+        arr = None
+        for key in ('chapters', 'results', 'list', 'items', 'data'):
+            v = data.get(key) if isinstance(data, dict) else None
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                arr = v
+                break
+        if arr is None:
+            arr = self._find_key_list(data, {'title', 'index', 'id'})
+        if not arr:
+            open(os.path.join(APP_DIR, 'chapters_dump.json'), 'w', encoding='utf-8').write(json.dumps(data, ensure_ascii=False)[:200000])
+            raise RuntimeError('章节数组未找到, 见 chapters_dump.json')
+        out = []
+        for i, c in enumerate(arr):
+            idx = c.get('index')
+            if idx is None:
+                idx = c.get('idx') or c.get('chapter_idx') or (i + 1)
+            cid = c.get('id') or c.get('chapter_id') or ''
+            title = c.get('title') or c.get('name') or ('第%d集' % (i + 1))
+            out.append({'index': int(idx), 'cid': str(cid), 'title': str(title).strip()})
+        out.sort(key=lambda x: x['index'])
+        self.status('获取到 %d 章' % len(out))
+        return out
 
-    def get_audio_url(self, album_id, chapter_idx):
-        self._ensure_warm()
-        if self.good_play:
-            host, path, bf = self.good_play
+    def get_audio_url(self, album_id, chapter):
+        ix = chapter['index']
+        cid = chapter['cid']
+        bodies = []
+        if cid:
+            bodies.append({'album_id': album_id, 'chapter_id': cid})
+        bodies.append({'album_id': album_id, 'chapter_idx': ix})
+        if cid:
+            bodies.append({'album_id': album_id, 'chapter_idx': ix, 'chapter_id': cid})
+        bodies.append({'album_id': album_id, 'idx': ix})
+        self.warmup()
+        last = ''
+        for body in bodies:
             try:
-                r = self.session.post(host + path, json=bf(album_id, chapter_idx), timeout=15)
-                if r.status_code == 200:
-                    u = self._find_url(r.json())
-                    if u:
-                        return u
-            except Exception:
-                pass
-        hosts = ([self.good_chapter_host] if self.good_chapter_host else []) + [h for h in API_HOSTS if h != self.good_chapter_host]
-        last = 'play_url 未获取'
-        for host in hosts:
-            for path in PLAY_PATHS:
-                for bf in PLAY_BODIES:
-                    body = bf(album_id, chapter_idx)
-                    try:
-                        r = self.session.post(host + path, json=body, timeout=15)
-                        if r.status_code != 200:
-                            last = '%d %s%s' % (r.status_code, host, path)
-                            continue
-                        j = r.json()
-                        url = self._find_url(j)
-                        if url:
-                            self.good_play = (host, path, bf)
-                            return url
-                        last = 'play_url未找到 %s%s: %s' % (host, path, str(j)[:160])
-                        self._dump('play_dump.json', json.dumps(j, ensure_ascii=False))
-                    except Exception as e:
-                        last = str(e)
-                        continue
-        raise RuntimeError(last)
+                r = self.session.post(PLAY_API, json=body, timeout=15)
+                if r.status_code != 200:
+                    last = 'HTTP %d' % r.status_code
+                    continue
+                j = r.json()
+                u = self._find_url(j)
+                if u:
+                    return u
+                last = '无url字段'
+                open(os.path.join(APP_DIR, 'play_dump.json'), 'w', encoding='utf-8').write(json.dumps(j, ensure_ascii=False)[:200000])
+            except Exception as e:
+                last = str(e)
+        raise RuntimeError('play_url 未返回: %s' % last)
 
 
 def _probe_file(session, url, headers, timeout):
@@ -383,7 +314,6 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
     headers = {
         'User-Agent': BROWSER_UA,
         'Referer': SITE_REFERER,
-        'Origin': SITE_ORIGIN,
         'Accept': '*/*',
         'Accept-Encoding': 'identity',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
@@ -426,6 +356,7 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
             if total is not None and accept_range and total >= 1 * 1024 * 1024:
                 seg_size = (total + 1) // 2
                 plans = []
+                part_files = []
                 for i in range(2):
                     s = i * seg_size
                     e = min(s + seg_size - 1, total - 1)
@@ -440,16 +371,17 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     futures = {}
                     for s, e, p in plans:
-                        f = ex.submit(_download_range, session, url, headers, s, e, p, (10, 60))
-                        futures[f] = (s, e, p)
+                        futures[ex.submit(_download_range, session, url, headers, s, e, p, (10, 60))] = p
                     for f in futures:
-                        s, e, p = futures[f]
-                        results[p] = f.result()
-                        if results[p] == -2:
-                            rate_limited = True
-                        elif results[p] == -3:
-                            no_range = True
+                        results[futures[f]] = f.result()
+                for p in results:
+                    if results[p] == -2:
+                        rate_limited = True
+                    elif results[p] == -3:
+                        no_range = True
                 if rate_limited or no_range:
+                    if status_cb:
+                        status_cb('分段不可用, 降级单连接...')
                     for p in part_files:
                         if os.path.exists(p):
                             try:
@@ -457,7 +389,8 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
                             except OSError:
                                 pass
                     part_files = []
-                    if _single_download() == 'rate_limited':
+                    r = _single_download()
+                    if r == 'rate_limited':
                         raise Exception('单连接也被限流')
                     return True, ''
                 written_total = 0
@@ -478,7 +411,8 @@ def download_audio(session, url, save_path, retry=3, status_cb=None, stopping_ch
                                 out.write(buf)
                 os.replace(temp_path, save_path)
                 return True, ''
-            if _single_download() == 'rate_limited':
+            r = _single_download()
+            if r == 'rate_limited':
                 raise Exception('单连接被限流')
             return True, ''
         except Exception as e:
@@ -578,14 +512,13 @@ class DownloadApp:
 
         pane = ttk.PanedWindow(self.root, orient=tk.HORIZONTAL)
         pane.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 5))
-
         left = ttk.LabelFrame(pane, text='搜索结果')
         result_frame = ttk.Frame(left)
         result_frame.pack(fill=tk.BOTH, expand=True)
         self.result_tree = ttk.Treeview(result_frame, columns=('idx', 'title', 'narrator'), show='headings', height=20)
         self.result_tree.heading('idx', text='序号', anchor=tk.CENTER)
         self.result_tree.heading('title', text='书名', anchor=tk.CENTER)
-        self.result_tree.heading('narrator', text='演播', anchor=tk.CENTER)
+        self.result_tree.heading('narrator', text='演播/集数', anchor=tk.CENTER)
         self.result_tree.column('idx', width=60, minwidth=50, anchor=tk.CENTER, stretch=False)
         self.result_tree.column('title', width=280, minwidth=200, anchor=tk.CENTER, stretch=True)
         self.result_tree.column('narrator', width=160, minwidth=100, anchor=tk.CENTER, stretch=True)
@@ -775,10 +708,13 @@ class DownloadApp:
             return
         self.search_results = books
         if not books:
-            self.status('未找到专辑（若日志全是403，说明站点WAF需要浏览器签名，请用 tyfm_pw.py 方案）')
+            self.status('未找到专辑')
             return
         for idx, b in enumerate(books, start=1):
-            self.result_tree.insert('', tk.END, values=(idx, b['title'], b['narrator']), iid=str(idx))
+            narr = b['narrator'] or ''
+            if b.get('count'):
+                narr = (narr + ' ' if narr else '') + '(%d集)' % b['count']
+            self.result_tree.insert('', tk.END, values=(idx, b['title'], narr), iid=str(idx))
         self.status('找到 %d 个专辑' % len(books))
 
     def on_book_select(self, event):
@@ -800,9 +736,9 @@ class DownloadApp:
         with self.downloading_lock:
             is_downloading = self.downloading
         if is_downloading:
-            msg = '确定要更换当前书籍为《%s》吗?\n当前有下载任务, 将等待正在下载的章节完成后停止并切换。' % book['title']
+            msg = '确定要更换为《%s》吗?\n当前有下载任务, 将等当前章节完成后停止并切换。' % book['title']
         else:
-            msg = '确定要更换当前书籍为《%s》吗?' % book['title']
+            msg = '确定要更换为《%s》吗?' % book['title']
         if not messagebox.askyesno('更换确认', msg):
             return
         if not is_downloading:
@@ -822,9 +758,7 @@ class DownloadApp:
             self.stop_download_internal()
 
     def _switch_book(self, book):
-        if self.destroyed:
-            return
-        if self._pending_book is not book:
+        if self.destroyed or self._pending_book is not book:
             return
         self._pending_book = None
         with self.record_lock:
@@ -832,7 +766,7 @@ class DownloadApp:
         self.json_path = None
         self.current_book = book
         self.current_book_title = book['title']
-        self.current_book_narrator = book['narrator']
+        self.current_book_narrator = book.get('narrator') or ''
         self.status('加载专辑: %s' % book['title'])
         for item in self.chapter_tree.get_children():
             self.chapter_tree.delete(item)
@@ -850,7 +784,6 @@ class DownloadApp:
         token = self.load_token
 
         def load():
-            self.status('正在获取章节列表...')
             try:
                 chapters = self.client.get_chapters(book)
             except Exception as e:
@@ -873,6 +806,7 @@ class DownloadApp:
         self.update_chapters(chapters)
 
     def stop_download_internal(self):
+        pending = None
         with self.downloading_lock:
             if not self.downloading:
                 pending = self._pending_book
@@ -880,19 +814,17 @@ class DownloadApp:
                 need_switch = pending is not None
             else:
                 self.stopping = True
-                pending = self._pending_book
                 need_switch = False
         if need_switch and pending:
             self.root.after(0, lambda b=pending: self._switch_book(b))
             return
-        if not self.stopping:
-            return
-        self.status('正在等待当前任务下载完成并停止...')
-        try:
-            self.download_btn.config(state='disabled')
-            self.stop_btn.config(state='disabled')
-        except tk.TclError:
-            pass
+        if self.stopping:
+            self.status('正在等待当前章节完成后停止...')
+            try:
+                self.download_btn.config(state='disabled')
+                self.stop_btn.config(state='disabled')
+            except tk.TclError:
+                pass
 
     def stop_download(self):
         if not self.downloading:
@@ -922,11 +854,10 @@ class DownloadApp:
                 except tk.TclError:
                     return
         self.status('获取到 %d 个章节' % len(chapters))
-        total = len(chapters)
         self.start_entry.delete(0, tk.END)
         self.start_entry.insert(0, '1')
         self.end_entry.delete(0, tk.END)
-        self.end_entry.insert(0, str(total))
+        self.end_entry.insert(0, str(len(chapters)))
         self.refresh_stats_from_json()
         self.update_interval_total()
 
@@ -981,9 +912,8 @@ class DownloadApp:
                 item_id = items.get(int(key))
                 if not item_id:
                     continue
-                st = self._record_status(entry)
                 try:
-                    self.chapter_tree.set(item_id, 'status', st)
+                    self.chapter_tree.set(item_id, 'status', self._record_status(entry))
                 except tk.TclError:
                     pass
 
@@ -1018,7 +948,7 @@ class DownloadApp:
 
     def update_interval_total(self):
         start, end = self.get_range_values()
-        count = end - start + 1 if start is not None else 0
+        count = end - start + 1 if start is not None and end is not None else 0
         try:
             self.total_label.config(text='总数: %d' % count)
         except tk.TclError:
@@ -1052,7 +982,7 @@ class DownloadApp:
                 messagebox.showinfo('提示', '已有下载任务进行中')
                 return
             if self._pending_book:
-                messagebox.showinfo('提示', '正在切换书籍，请等待当前任务下载完成')
+                messagebox.showinfo('提示', '正在切换书籍，请稍候')
                 return
         with self.chapters_lock:
             if not self.current_chapters:
@@ -1089,14 +1019,13 @@ class DownloadApp:
     def download_one_chapter(self, chap_num, chap, save_dir, json_path, album_id, sid):
         if sid != self.session_id or self.stopping:
             return False, '取消'
-        chap_title = chap['title']
         key = str(chap_num)
         with self.record_lock:
             entry = self.record_cache.get(key)
             if entry and self._is_done(entry):
                 self.update_chapter_status(chap_num, '完成')
                 return True, '完成'
-        filename = '%s.m4a' % sanitize_name(chap_title)
+        filename = '%s.m4a' % sanitize_name(chap['title'])
         filepath = os.path.join(save_dir, filename)
         if os.path.exists(filepath) and os.path.getsize(filepath) > 0:
             self.status('跳过已存在: %s' % filename)
@@ -1104,37 +1033,37 @@ class DownloadApp:
                 return False, '取消'
             self._mark_chapter_done(chap_num, key, json_path)
             return True, '完成'
-        self.status('处理: %s' % chap_title)
+        self.status('处理: %s' % chap['title'])
         audio_url = ''
         url_err = ''
         try:
-            audio_url = self.client.get_audio_url(album_id, chap['index'])
+            audio_url = self.client.get_audio_url(album_id, chap)
         except Exception as e:
             url_err = str(e) or '获取链接失败'
         if sid != self.session_id:
             return False, '取消'
         if not audio_url:
-            self.status('失败: %s (%s)' % (chap_title, url_err))
+            self.status('失败: %s (%s)' % (chap['title'], url_err))
             with self.record_lock:
                 self.record_cache[key] = {'status': '失败', 'err': url_err}
             self.update_chapter_status(chap_num, '失败')
             self.flush_record(json_path)
             self._update_stats_from_cache()
             return False, url_err
-        self.status('下载: %s' % chap_title)
+        self.status('下载: %s' % chap['title'])
         success, err = download_audio(self.client.download_session, audio_url, filepath, status_cb=self.status, stopping_check=lambda: sid != self.session_id or self.stopping)
         if sid != self.session_id:
             return False, '取消'
         if not success:
             if err == '已取消':
                 return False, '取消'
-            self.status('失败: %s (%s)' % (chap_title, err or '下载失败'))
-            self.update_chapter_status(chap_num, '失败')
+            self.status('失败: %s (%s)' % (chap['title'], err or '下载失败'))
             with self.record_lock:
-                self.record_cache[key] = {'status': '失败', 'err': err or '下载失败'}
+                self.record_cache[key] = {'status': '失败', 'err': err}
+            self.update_chapter_status(chap_num, '失败')
             self.flush_record(json_path)
             self._update_stats_from_cache()
-            return False, err or '下载失败'
+            return False, err
         self.status('完成: %s' % filename)
         self._mark_chapter_done(chap_num, key, json_path)
         return True, '完成'
@@ -1149,9 +1078,8 @@ class DownloadApp:
                 if not self.record_cache:
                     return
                 try:
-                    to_save = dict(self.record_cache)
                     with open(tmp, 'w', encoding='utf-8') as f:
-                        json.dump(to_save, f, ensure_ascii=False)
+                        json.dump(dict(self.record_cache), f, ensure_ascii=False)
                     os.replace(tmp, path)
                 except Exception as e:
                     self.error('保存记录失败: %s' % e)
@@ -1163,9 +1091,9 @@ class DownloadApp:
 
     def _prepare_context(self):
         save_root = self.download_folder.get() or os.path.join(APP_DIR, 'tyfm下载')
+        book_title = self.current_book_title
+        book_narrator = self.current_book_narrator
         with self.chapters_lock:
-            book_title = self.current_book_title
-            book_narrator = self.current_book_narrator
             current_chapters = list(self.current_chapters)
         book = self.current_book
         album_id = book['id'] if book else None
@@ -1177,10 +1105,9 @@ class DownloadApp:
             try:
                 with self.json_lock:
                     with open(json_path, 'r', encoding='utf-8') as f:
-                        old_record = json.load(f)
-                normalized = self._normalize_record(old_record)
+                        old = json.load(f)
                 with self.record_lock:
-                    self.record_cache.update(normalized)
+                    self.record_cache.update(self._normalize_record(old))
             except Exception as e:
                 self.error('读取记录失败: %s' % e)
         return save_dir, current_chapters, json_path, album_id
@@ -1206,7 +1133,7 @@ class DownloadApp:
                     return False
                 chap_num, chap = pending[pending_index]
                 future = executor.submit(self.download_one_chapter, chap_num, chap, save_dir, json_path, album_id, sid)
-                active[future] = (chap_num, chap)
+                active[future] = chap_num
                 pending_index += 1
                 return True
             return False
@@ -1220,20 +1147,17 @@ class DownloadApp:
             if active:
                 done, _ = wait(list(active.keys()), timeout=0.5, return_when=FIRST_COMPLETED)
                 for future in done:
-                    chap_num, _c = active.pop(future)
+                    cn = active.pop(future)
                     try:
                         future.result(timeout=0)
                     except Exception as e:
-                        self.error('章节 %d 下载异常: %s' % (chap_num, e))
+                        self.error('章节 %d 异常: %s' % (cn, e))
             if self.stopping and not active:
                 break
             while len(active) < self.max_workers:
                 if not submit_next():
                     break
-        if sid != self.session_id:
-            executor.shutdown(wait=False)
-        else:
-            executor.shutdown(wait=True)
+        executor.shutdown(wait=(sid == self.session_id))
 
     def download_range_worker(self, start, end, sid):
         try:
@@ -1241,7 +1165,7 @@ class DownloadApp:
                 return
             save_dir, current_chapters, json_path, album_id = self._prepare_context()
             with self.record_lock:
-                snapshot = self.record_cache.copy()
+                snapshot = dict(self.record_cache)
             pending = []
             for i in range(start, end + 1):
                 if i - 1 >= len(current_chapters):
@@ -1274,6 +1198,7 @@ class DownloadApp:
                 self.stop_btn.config(state='normal')
             except tk.TclError:
                 pass
+
         try:
             self.root.after(0, _restore_ui)
         except tk.TclError:
@@ -1328,7 +1253,7 @@ class DownloadApp:
             self.close_waiting = True
             self.stopping = True
             self._pending_book = None
-            self.status('正在等待当前任务下载完成并退出...')
+            self.status('正在等待当前章节完成后退出...')
             try:
                 self.download_btn.config(state='disabled')
                 self.stop_btn.config(state='disabled')

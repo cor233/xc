@@ -57,5 +57,5 @@ jobs:
       - name: 上传 Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: tyfm-nuitka
+          name: tyfm
           path: dist/tyfm.dist/

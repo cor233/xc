@@ -16,11 +16,10 @@ BROWSER_UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
               'AppleWebKit/537.36 (KHTML, like Gecko) '
               'Chrome/159.0.0.0 Safari/537.36 Edg/159.0.0.0')
 
-SEARCH_HOST = 'https://api-preview.toulaopao.cc'
-DATA_HOST = 'https://appp.fdhtbz.cn'
-SEARCH_API = SEARCH_HOST + '/listening-api/search'
-CHAPTER_API = DATA_HOST + '/listening-api/chapters/{album_id}?cache_meta=1'
-PLAY_API = DATA_HOST + '/listening-api/play'
+HOST = 'https://tingyouba.com'
+SEARCH_API = HOST + '/listening-api/search'
+CHAPTER_API = HOST + '/listening-api/chapters/{album_id}?cache_meta=1'
+PLAY_API = HOST + '/listening-api/play'
 
 SITE_ORIGIN = 'https://tingyouba.com'
 SITE_REFERER = 'https://tingyouba.com/'
@@ -42,7 +41,7 @@ def get_data_dir():
     exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
     candidates = [exe_dir]
     if os.environ.get('APPDATA'):
-        candidates.append(os.path.join(os.environ['APPDATA'], 'tyfm下载'))
+        candidates.append(os.path.join(os.environ['APPDATA'], 'tyfm'))
     candidates.append(os.path.expanduser('~'))
     for d in candidates:
         try:
@@ -58,6 +57,50 @@ def get_data_dir():
 
 
 APP_DIR = get_data_dir()
+
+
+def resource_path(name):
+    candidates = []
+    base = getattr(sys, '_MEIPASS', None)
+    if base:
+        candidates.append(os.path.join(base, name))
+    exe_dir = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+    candidates.append(os.path.join(exe_dir, name))
+    if not getattr(sys, 'frozen', False):
+        candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), name))
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+def _ensure_std_streams():
+    if sys.stdout is None:
+        try:
+            sys.stdout = open(os.devnull, 'w')
+        except Exception:
+            pass
+    if sys.stderr is None:
+        try:
+            sys.stderr = open(os.devnull, 'w')
+        except Exception:
+            pass
+
+
+def _bootstrap_log():
+    try:
+        path = os.path.join(APP_DIR, LOG_FILE)
+        with open(path, 'a', encoding='utf-8') as f:
+            f.write('%s [START] python=%s frozen=%s exe=%s appdir=%s\n' % (
+                time.strftime('%Y-%m-%d %H:%M:%S'),
+                sys.version.split()[0],
+                getattr(sys, 'frozen', False),
+                sys.executable,
+                APP_DIR,
+            ))
+    except Exception:
+        pass
+
 
 _WIN_RESERVED = {'CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM2', 'COM3', 'COM4', 'COM5',
                  'COM6', 'COM7', 'COM8', 'COM9', 'LPT1', 'LPT2', 'LPT3', 'LPT4',
@@ -147,7 +190,7 @@ class SourceClient:
         if depth > 8:
             return None
         if isinstance(obj, str):
-            if obj.startswith('http') and any(x in obj for x in ('.m4a', '.mp3', '.aac', '.m3u8', 'tingyou', 'fdhtbz', 'toulaopao')):
+            if obj.startswith('http') and any(x in obj for x in ('.m4a', '.mp3', '.aac', '.m3u8', 'tingyou')):
                 return obj
             return None
         if isinstance(obj, dict):
@@ -1289,19 +1332,20 @@ class DownloadApp:
 
 
 def main():
+    _ensure_std_streams()
+    _bootstrap_log()
     import ctypes
     try:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID('tyfm.downloader')
     except Exception:
         pass
     root = tk.Tk()
-    try:
-        base = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
-        ico = os.path.join(base, 'icon.ico')
-        if os.path.exists(ico):
+    ico = resource_path('icon.ico')
+    if ico:
+        try:
             root.iconbitmap(ico)
-    except Exception:
-        pass
+        except Exception:
+            pass
     app = DownloadApp(root)
 
     def _excepthook(exc_type, exc_value, exc_tb):
@@ -1310,7 +1354,11 @@ def main():
             app.error('未捕获异常:\n%s' % msg, '全局')
         except Exception:
             pass
-        sys.__excepthook__(exc_type, exc_value, exc_tb)
+        try:
+            if sys.stderr is not None:
+                sys.__excepthook__(exc_type, exc_value, exc_tb)
+        except Exception:
+            pass
 
     def _thread_excepthook(args):
         msg = ''.join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))

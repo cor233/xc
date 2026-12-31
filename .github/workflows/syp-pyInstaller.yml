@@ -29,5 +29,5 @@ jobs:
     - name: 上传 Artifact
       uses: actions/upload-artifact@v4
       with:
-        name: syp-pyinstaller
+        name: syp
         path: syp/dist/syp/
